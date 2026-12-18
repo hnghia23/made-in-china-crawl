@@ -1,0 +1,128 @@
+name: Crawl agriculture products
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Only crawl the first N urls of each part (empty = all, e.g. 5 to test)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: crawl-agriculture
+  cancel-in-progress: false
+
+jobs:
+  crawl:
+    # ubuntu-latest is now 26.04, which Playwright 1.59 can't install browser deps for
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6]
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Playwright browsers
+        run: playwright install --with-deps chromium
+
+      - name: Run crawler part ${{ matrix.part }}
+        env:
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          args="--part ${{ matrix.part }} --parts 6"
+          if [ -n "$LIMIT" ]; then args="$args --limit $LIMIT"; fi
+          python agriculture/crawl_products_agriculture.py $args
+
+      - name: Stage part ${{ matrix.part }} output
+        if: always()
+        run: |
+          mkdir -p stage
+          for f in product_${{ matrix.part }}.csv sold_links_${{ matrix.part }}.csv retry_links_${{ matrix.part }}.csv; do
+            if [ -f "agriculture/output/$f" ]; then cp "agriculture/output/$f" stage/; fi
+          done
+
+      - name: Upload part ${{ matrix.part }} output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agriculture-output-${{ matrix.part }}
+          path: stage
+          if-no-files-found: warn
+
+  commit:
+    needs: crawl
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pandas
+        run: pip install pandas==2.2.3
+
+      - name: Download all parts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: agriculture-output-*
+          path: parts
+
+      - name: Copy parts into agriculture/output
+        run: |
+          mkdir -p agriculture/output
+          for i in 1 2 3 4 5 6; do
+            src="parts/agriculture-output-$i"
+            for f in product_$i.csv sold_links_$i.csv; do
+              if [ -f "$src/$f" ]; then cp "$src/$f" agriculture/output/; fi
+            done
+            # a part with no retry file this run has no failures left
+            if [ -f "$src/retry_links_$i.csv" ]; then
+              cp "$src/retry_links_$i.csv" agriculture/output/
+            elif [ -d "$src" ]; then
+              rm -f "agriculture/output/retry_links_$i.csv"
+            fi
+          done
+          rm -rf parts
+
+      - name: Merge parts into product.csv
+        run: |
+          python - <<'EOF'
+          import glob
+          import pandas as pd
+          files = sorted(glob.glob("agriculture/output/product_[0-9]*.csv"))
+          if files:
+              df = pd.concat([pd.read_csv(f) for f in files]).drop_duplicates("url")
+              df.to_csv("agriculture/output/product.csv", index=False, encoding="utf-8-sig", lineterminator="\n")
+              print(f"{len(df)} rows from {len(files)} parts")
+          EOF
+
+      - name: Commit results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # -f: retry_links*.csv is in .gitignore
+          git add -A -f agriculture/output
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "Update agriculture crawl output"
+          git pull --rebase
+          git push
